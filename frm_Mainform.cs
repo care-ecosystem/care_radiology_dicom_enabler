@@ -1719,7 +1719,7 @@ namespace Plexus_DICOM_Enabler
                 notLoadedKind = BannerKind.Warning;
             }
             else if (baseUrl == string.Empty)
-                notLoadedReason = "The CARE server url is not set, so the DICOM Enablers cannot be loaded.";
+                notLoadedReason = "The CARE server url is not set, so the DICOM Enablers cannot be loaded. Run Initializer.bat as administrator to set it, then reopen the app.";
             else if (!ucls_ServiceToken.TryGetAuthorizationHeader(Global._applicationPath, out authorization, out tokenError))
                 notLoadedReason = "The DICOM Enablers cannot be loaded: " + tokenError;
             if (notLoadedReason != null)
@@ -1910,7 +1910,7 @@ namespace Plexus_DICOM_Enabler
             string notLoadedReason = null;
             string authorization = null;
             if (baseUrl == string.Empty)
-                notLoadedReason = "The CARE server url is not set, so the facilities cannot be loaded.";
+                notLoadedReason = "The CARE server url is not set, so the facilities cannot be loaded. Run Initializer.bat as administrator to set it, then reopen the app.";
             else if (!ucls_ServiceToken.TryGetAuthorizationHeader(Global._applicationPath, out authorization, out string tokenError))
                 notLoadedReason = "The facilities cannot be loaded: " + tokenError;
             if (notLoadedReason != null)

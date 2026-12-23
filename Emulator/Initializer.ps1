@@ -11,7 +11,8 @@ Must be run as Administrator: the backups in C:\ProgramData\CARE DICOM Enabler\B
 readable by Administrators and SYSTEM only. After connecting to MySQL:
   - plexus_mi2 exists: it is backed up in full (every table and row) to a new
     Backups\<yyyy-MM-dd_HH-mm-ss>\plexus_mi2.sql, then schema.sql / care_tables.sql are run on
-    it. It is never dropped. If the backup fails nothing is changed.
+    it. If the backup fails nothing is changed. It is dropped and created again only when the CARE
+    server URL changes and the user chooses to clean it (see below).
   - plexus_mi2 does not exist and Backups\ has backups (made by Reset.bat or by an earlier run):
     the user can pick one to restore. The database is restored from its plexus_mi2.sql, then
     schema.sql / care_tables.sql are run, then its SCP and FailedSCP folders are copied back
@@ -24,6 +25,19 @@ care_config (care_service_token), encrypted with Windows DPAPI for this machine:
 the app decrypt it on this machine only when they call CARE, and a copy of the database taken to
 another machine cannot decrypt it. A token already set is kept unless you choose to replace it, so
 re-run this script to rotate the token.
+
+Once connected to MySQL, and before the database is changed, it asks for the CARE server URL
+and the CARE API token (static API key) and writes them to the config files next to
+CARE_DICOM_Enabler.exe, so one build can be used with any CARE server.
+A value already set is kept unless you choose to change it (the URL is shown, the API token never is);
+one that is not set must be entered. When the database holds data of another CARE server, the user
+chooses, after the backup, to clean it (the MySQL password must be typed), to keep it, or
+to stay on the previous server. The URL is saved only after that choice.
+care_config care_server_url records which server the data belongs to. When it is not recorded yet
+(a database or backup from an older version), the user is asked once, even if the URL is unchanged.
+
+The services are stopped before the backup, and the user is asked to close the app, so nothing is saved
+to the database after it. They are not started again: a message at the end reminds the user to do it.
 
 Env vars (all optional):
   DICOM_MYSQL_HOST         MySQL host              (default: localhost)
@@ -46,6 +60,9 @@ Env vars (all optional):
                             (default: care)
   DICOM_SERVICE_TOKEN      CARE service-account token to store without asking (unattended
                             setup). Replaces a token already set.
+  DICOM_CARE_URL           CARE server URL to set without asking, e.g. https://care.example.org
+  DICOM_STATIC_API_KEY     Static API key (CARE_RADIOLOGY_WEBHOOK_SECRET on the CARE server) to
+                            set without asking
 #>
 
 $MySqlHost   = if ($env:DICOM_MYSQL_HOST) { $env:DICOM_MYSQL_HOST } else { 'localhost' }
@@ -60,8 +77,15 @@ $NewPwd      = if ($env:DICOM_MYSQL_NEW_PWD) { $env:DICOM_MYSQL_NEW_PWD } else {
 # Same folder Reset.bat backs up to
 $BackupRoot  = Join-Path $env:ProgramData 'CARE DICOM Enabler\Backups'
 $BackupDir   = Join-Path $BackupRoot (Get-Date -Format 'yyyy-MM-dd_HH-mm-ss')
+# care_config key: the CARE server URL the data in the database belongs to
+$ServerUrlKey = 'care_server_url'
+# The app's exe names (as in Reset.ps1)
+$AppProcessNames = @('CARE_DICOM_Enabler', 'Plexus_DICOM_Enabler')
 # Names the app installs the services under (uctrl_ServerManager.cs)
 $ServiceNames = @('Care MWL SCP Service', 'Care Store SCP Service', 'Care Store SCU Service')
+# The services' exe names (AssemblyName). Their ProjectInstaller registers other service names
+# (CARE_MWL_Service, ...), so installed services are found by the exe they run: Get-EnablerServices
+$ServiceProcessNames = @('CARE_MWL_Service', 'CARE_StoreSCP_Service', 'CARE_SCU_Service', 'Plexus_Auth_Service')
 
 $script:HadFailure = $false
 $careTablesOk = $false
@@ -238,16 +262,20 @@ function Restore-Database {
     return $false
 }
 
+# The installed DICOM Enabler services (Win32_Service), under whatever name they were registered:
+# those running one of the service exes, or named as the app names them
+function Get-EnablerServices {
+    $exePattern = '(^|[\\/"])(' + ($ServiceProcessNames -join '|') + ')\.exe'
+    Get-CimInstance -ClassName Win32_Service -ErrorAction Stop |
+        Where-Object { $_.PathName -match $exePattern -or $ServiceNames -contains $_.Name }
+}
+
 # Install folder, for the default SCP / FailedSCP folders: DICOM_INSTALL_DIR, then the installed
 # services, then the folder above this script (bin\<Config>\scripts\..) when it holds the exe.
 function Get-InstallDir {
     if ($env:DICOM_INSTALL_DIR) { return $env:DICOM_INSTALL_DIR }
-    foreach ($name in $ServiceNames) {
-        $svcInfo = Get-CimInstance -ClassName Win32_Service -Filter "Name='$name'" -ErrorAction SilentlyContinue
-        if ($svcInfo -and $svcInfo.PathName) {
-            $exePath = if ($svcInfo.PathName -match '^"([^"]+)"') { $Matches[1] } else { ($svcInfo.PathName -split ' ')[0] }
-            return (Split-Path $exePath -Parent)
-        }
+    foreach ($svcInfo in @(try { Get-EnablerServices } catch { })) {
+        if ($svcInfo.PathName -match '^\s*"?(.+?\.exe)') { return (Split-Path $Matches[1] -Parent) }
     }
     $parent = Split-Path $PSScriptRoot -Parent
     if ($parent -and (Test-Path -LiteralPath (Join-Path $parent 'CARE_DICOM_Enabler.exe'))) { return $parent }
@@ -416,6 +444,282 @@ function ConvertTo-ServiceToken {
     return $token
 }
 
+# The CARE server URL and static API key are kept in the config files next to CARE_DICOM_Enabler.exe,
+# under a different name in each. ApiKey is the static API key (CARE_RADIOLOGY_WEBHOOK_SECRET on the server).
+$CareConfigFiles = @(
+    @{ File = 'CARE_DICOM_Enabler.exe.config'; Url = 'careBackendURL'; ApiKey = 'staticAPIKey'; AuthUrl = 'authURL' }
+    @{ File = 'CARE_MWL_Service.exe.config';   Url = 'careBaseUrl';    ApiKey = 'careToken' }
+    @{ File = 'CARE_SCU_Service.exe.config';   Url = 'careBackendURL'; ApiKey = 'staticAPIKey' }
+)
+
+# Folder whose config files are changed: DICOM_INSTALL_DIR, then the build this script ships in, then
+# the installed services' folder.
+function Get-ConfigDir {
+    if ($env:DICOM_INSTALL_DIR) { return $env:DICOM_INSTALL_DIR }
+    $parent = Split-Path $PSScriptRoot -Parent
+    if ($parent -and (Test-Path -LiteralPath (Join-Path $parent 'CARE_DICOM_Enabler.exe'))) { return $parent }
+    return Get-InstallDir
+}
+
+function Read-XmlFile {
+    param([string]$Path)
+    $xml = New-Object System.Xml.XmlDocument
+    $xml.PreserveWhitespace = $true
+    $xml.Load($Path)
+    return ,$xml
+}
+
+function Get-AppSetting {
+    param([System.Xml.XmlDocument]$Xml, [string]$Key)
+    $node = $Xml.SelectSingleNode("/configuration/appSettings/add[@key='$Key']")
+    if ($node) { return $node.GetAttribute('value').Trim() }
+    return ''
+}
+
+# Returns $true when the value was changed. A missing key is added.
+function Set-AppSetting {
+    param([System.Xml.XmlDocument]$Xml, [string]$Key, [string]$Value)
+    $node = $Xml.SelectSingleNode("/configuration/appSettings/add[@key='$Key']")
+    if (-not $node) {
+        $parent = $Xml.SelectSingleNode('/configuration/appSettings')
+        if (-not $parent) { throw 'the file has no appSettings section' }
+        $node = $Xml.CreateElement('add')
+        $node.SetAttribute('key', $Key)
+        [void]$parent.AppendChild($node)
+    } elseif ($node.GetAttribute('value') -ceq $Value) {
+        return $false
+    }
+    $node.SetAttribute('value', $Value)
+    return $true
+}
+
+# Enter = no
+function Read-YesNo {
+    param([string]$Prompt)
+    while ($true) {
+        $answer = "$(Read-Host $Prompt)".Trim()
+        if ($answer -ieq 'y' -or $answer -ieq 'yes') { return $true }
+        if ($answer -eq '' -or $answer -ieq 'n' -or $answer -ieq 'no') { return $false }
+        Write-Host "  Please answer Y or N." -ForegroundColor Yellow
+    }
+}
+
+# The URL without a trailing slash, or $null (with the reason) when it is not usable
+function ConvertTo-CareUrl {
+    param([string]$Text)
+    $url = "$Text".Trim().TrimEnd('/')
+    if (-not $url) { return $null }
+    $uri = $null
+    $reason = $null
+    if ($url -notmatch '^(?i)https?://') {
+        $reason = 'it must start with https:// or http://'
+        # Only suggest a correction for a plain host name, not for ftp://..., https:/... etc.
+        if ($url -match '^[A-Za-z0-9.-]+(:\d+)?(/\S*)?$') { $reason += ". Did you mean https://$url ?" }
+    } elseif ($url -match '\s') {
+        $reason = 'it must not contain spaces.'
+    } elseif (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref]$uri) -or -not $uri.Host) {
+        $reason = 'the server name or port is not valid.'
+    } elseif ($uri.UserInfo -or $uri.Query -or $uri.Fragment) {
+        $reason = "it must be the server address only, without a user name, '?' or '#'."
+    }
+    if ($reason) {
+        Write-Host "  Not accepted: $reason" -ForegroundColor Yellow
+        Write-Host "  Example: https://care.example.org or http://192.168.1.10:9000" -ForegroundColor Yellow
+        return $null
+    }
+    return $url
+}
+
+# Puts back the files Save-CareSettings wrote. $Written: @{ Path; Name; Original (bytes) }
+function Undo-CareSettings {
+    param([object[]]$Written)
+    foreach ($w in $Written) {
+        try {
+            [IO.File]::WriteAllBytes($w.Path, $w.Original)
+            Write-Info "Put back the previous $($w.Name)"
+        } catch {
+            Write-Fail "Could not put back the previous $($w.Name): $($_.Exception.Message). The services may now use different CARE servers." "Do not start the services. Make $($w.Path) writable and re-run Initializer.bat."
+        }
+    }
+}
+
+# Writes the URL / API key ($null = leave as is) to every config file, or to none: every file is read
+# and changed in memory first, and when one cannot be saved those already written are put back, so the
+# app and the services never use different servers. Returns @{ Ok; Written }; Written lists the files
+# changed, for Undo-CareSettings. The app and the services read them only when they start.
+function Save-CareSettings {
+    param([string]$Dir, [string]$Url, [string]$ApiKey)
+    $written = @()
+    $path = $Dir
+    try {
+        $pending = @()
+        foreach ($c in $CareConfigFiles) {
+            $path = Join-Path $Dir $c.File
+            $original = [IO.File]::ReadAllBytes($path)
+            $xml = Read-XmlFile $path
+            $changed = $false
+            if ($Url) {
+                if (Set-AppSetting $xml $c.Url $Url) { $changed = $true }
+                if ($c.AuthUrl -and (Set-AppSetting $xml $c.AuthUrl "$Url/api/token/")) { $changed = $true }
+            }
+            if ($ApiKey -and (Set-AppSetting $xml $c.ApiKey $ApiKey)) { $changed = $true }
+            if ($changed) { $pending += @{ Path = $path; Name = $c.File; Original = $original; Xml = $xml } }
+        }
+        if ($Url) {
+            $path = Join-Path $Dir 'cfg\common.cfg'
+            $original = [IO.File]::ReadAllBytes($path)
+            $xml = Read-XmlFile $path
+            $node = $xml.SelectSingleNode('/configurations/authURL')
+            if ($node -and $node.InnerText -cne "$Url/api/token/") {
+                $node.InnerText = "$Url/api/token/"
+                $pending += @{ Path = $path; Name = 'cfg\common.cfg'; Original = $original; Xml = $xml }
+            }
+        }
+        foreach ($file in $pending) {
+            $path = $file.Path
+            # Opened first, so a file that cannot be written is left untouched and needs no undo
+            [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::ReadWrite).Dispose()
+            # Listed before saving: a save that fails half-way is put back too
+            $written += $file
+            $file.Xml.Save($path)
+        }
+    } catch {
+        Write-Fail "Could not update ${path}: $($_.Exception.Message)" "Check the file exists and is writable, then re-run Initializer.bat."
+        Undo-CareSettings $written
+        return @{ Ok = $false; Written = @() }
+    }
+    foreach ($file in $written) { Write-Ok "Updated $($file.Name)" }
+    return @{ Ok = $true; Written = $written }
+}
+
+# ---------------------------------------------------------------------------
+# Changing the CARE server: the database holds the previous server's patients and worklist
+# ---------------------------------------------------------------------------
+# First value of a query, or '' when it fails (e.g. a table an older database does not have) or is NULL
+function Get-DbValue {
+    param([string]$Sql)
+    $result = Invoke-MySql $Sql
+    if ($result.ExitCode -ne 0) { return '' }
+    $value = "$($result.Output | Select-Object -First 1)".Trim()
+    if ($value -eq 'NULL') { return '' }
+    return $value
+}
+
+# "12 worklist item(s)", ... for each kind of server data in the database; nothing when there is none
+function Get-ServerDataSummary {
+    $tables = [ordered]@{
+        care_patient = 'patient(s)'; care_worklist = 'worklist item(s)'; care_service_request = 'service request(s)'
+        care_sync_upload = 'upload record(s)'; care_devices = 'device(s)'; patient = 'patient(s) (older tables)'; study = 'study(ies) (older tables)'
+    }
+    foreach ($table in $tables.Keys) {
+        $count = Get-DbValue "SELECT COUNT(*) FROM $DbName.$table;"
+        if ($count -match '^\d+$' -and [long]$count -gt 0) { "$count $($tables[$table])" }
+    }
+    if (Get-DbValue "SELECT config_value FROM $DbName.care_config WHERE config_key = 'facility_id';") { 'the selected facility' }
+}
+
+# Received DICOM files not uploaded yet: they belong to the previous server too
+function Get-PendingScpFiles {
+    $folder = Get-DbValue "SELECT REPLACE(config_value, '\\', '/') FROM $DbName.care_config WHERE config_key = 'scp_folder';"
+    if (-not $folder) { $folder = 'SCP' }
+    try {
+        if (-not [IO.Path]::IsPathRooted($folder)) { $folder = Join-Path $configDir $folder }
+        $folder = [IO.Path]::GetFullPath($folder)
+        return @{ Folder = $folder; Count = @(Get-ChildItem -LiteralPath $folder -Recurse -File -Force -ErrorAction SilentlyContinue).Count }
+    } catch {
+        return @{ Folder = $folder; Count = 0 }
+    }
+}
+
+# What is running: services by name, and the app's and services' processes (a service exe can also run
+# on its own, or outlive its service for a moment)
+function Get-RunningEnabler {
+    Get-EnablerServices | Where-Object { $_.State -ne 'Stopped' } | ForEach-Object { $_.Name }
+    Get-Process -Name ($AppProcessNames + $ServiceProcessNames) -ErrorAction SilentlyContinue |
+        ForEach-Object { "$($_.ProcessName).exe" } | Select-Object -Unique
+}
+
+# Stops the services and has the user close the app before the database is backed up, so nothing is
+# saved to it after the backup. They stay stopped: the user starts them at the end. Returns $false when
+# something is still running, or that cannot be checked; the database is then left as it is.
+function Stop-Enabler {
+    try {
+        foreach ($name in @(Get-EnablerServices | Where-Object { $_.State -ne 'Stopped' } | ForEach-Object { $_.Name })) {
+            Write-Host "  Stopping '$name'..."
+            try {
+                Stop-Service -Name $name -Force -ErrorAction Stop
+                (Get-Service -Name $name -ErrorAction Stop).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
+                Write-Ok "'$name' stopped."
+                $script:StoppedServices += $name
+            } catch {
+                Write-Fail "Could not stop '$name': $($_.Exception.Message). The database was not changed." "Stop it from services.msc, then re-run Initializer.bat."
+                return $false
+            }
+        }
+        # A stopped service's process can take a moment to exit
+        for ($i = 0; $i -lt 10 -and (Get-Process -Name $ServiceProcessNames -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
+        while ($true) {
+            $running = @(Get-RunningEnabler)
+            if ($running.Count -eq 0) { return $true }
+            Write-Warn "Still running: $($running -join ', '). Close the DICOM Enabler app, and end any other program listed from Task Manager, to continue."
+            $answer = "$(Read-Host '  Press Enter when done, or type C to cancel')".Trim()
+            if ($answer -ieq 'c' -or [Console]::IsInputRedirected) {
+                Write-Fail "The DICOM Enabler is still running. The database was not changed." "Close the app and stop the services, then re-run Initializer.bat."
+                return $false
+            }
+        }
+    } catch {
+        Write-Fail "Could not check whether the DICOM Enabler services are running: $($_.Exception.Message). The database was not changed." "Fix the problem above and re-run Initializer.bat."
+        return $false
+    }
+}
+
+# The user types the MySQL password to confirm the clean-up. $MySqlPwd was accepted by MySQL in step 3.
+function Confirm-MySqlPassword {
+    for ($attempt = 1; $attempt -le $MaxPasswordAttempts; $attempt++) {
+        $entered = Read-MaskedInput "  Enter the MySQL password for '$MySqlUser' to confirm (attempt $attempt of $MaxPasswordAttempts): "
+        if ("$entered" -ceq "$MySqlPwd") { return $true }
+        Write-Host "  Password not accepted." -ForegroundColor Yellow
+    }
+    return $false
+}
+
+# Asks what to do with the previous server's data. Returns 'clean', 'keep' or 'cancel'.
+function Select-HostChangeAction {
+    param([string]$PreviousUrl, [string]$NewUrl, [string[]]$Data, [string]$BackupPath)
+    $from = if ($PreviousUrl) { $PreviousUrl } else { 'an earlier setup (its CARE server was not recorded)' }
+    Write-Host ""
+    if ($PreviousUrl) {
+        Write-Warn "The database holds data from another CARE server."
+    } else {
+        Write-Warn "The database already holds data. If this machine already used $NewUrl (e.g. you are updating the DICOM Enabler), choose 2 to keep it."
+    }
+    Write-Host "    Data from  : $from"
+    Write-Host "    New server : $NewUrl"
+    Write-Host "    Contains   : $($Data -join ', ')"
+    Write-Host "    Backup     : $BackupPath" -ForegroundColor Green
+    $pending = Get-PendingScpFiles
+    if ($pending.Count -gt 0) {
+        Write-Warn "$($pending.Count) received DICOM file(s) in $($pending.Folder) are not uploaded yet. If they are from another CARE server, move them out before starting the services, or they may be sent to $NewUrl."
+    }
+    Write-Host ""
+    Write-Host "    1) Clean - delete ALL data and settings in '$DbName' and create new, empty tables$(if ($PreviousUrl) { ' (recommended)' })"
+    Write-Host "               The facility, DICOM Enabler and service token must be set again."
+    Write-Host "    2) Keep  - use the existing data with the new server $(if ($PreviousUrl) { '(only if it is the same CARE server at a new address)' } else { '(same CARE server as before)' })"
+    Write-Host "    3) $(if ($PreviousUrl) { "Cancel the server change - stay on $PreviousUrl" } else { 'Cancel - leave the data and the CARE server URL as they are, and ask again next time' })"
+    while ($true) {
+        $answer = "$(Read-Host '  Enter 1, 2 or 3')".Trim()
+        if ($answer -eq '3' -or (-not $answer -and [Console]::IsInputRedirected)) { return 'cancel' }
+        if ($answer -eq '2') { return 'keep' }
+        if ($answer -eq '1') {
+            if (Confirm-MySqlPassword) { return 'clean' }
+            Write-Fail "The MySQL password was not confirmed. Nothing was deleted and the CARE server URL was not changed." "Re-run Initializer.bat with the correct MySQL password."
+            return 'cancel'
+        }
+        Write-Host "  Please enter 1, 2 or 3." -ForegroundColor Yellow
+    }
+}
+
 $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if (-not $isAdmin) {
     # The backups are Administrators-only: without admin rights they would be silently ignored
@@ -427,7 +731,7 @@ if (-not $isAdmin) {
 # ---------------------------------------------------------------------------
 # Step 1: MySQL client available
 # ---------------------------------------------------------------------------
-Write-Step "1/8 Checking for the MySQL client (mysql.exe)"
+Write-Step "1/9 Checking for the MySQL client (mysql.exe)"
 
 $mysqlExe = $null
 if ($env:DICOM_MYSQL_BIN -and (Test-Path $env:DICOM_MYSQL_BIN)) {
@@ -444,7 +748,7 @@ if ($env:DICOM_MYSQL_BIN -and (Test-Path $env:DICOM_MYSQL_BIN)) {
     }
 }
 
-# mysqldump.exe is only needed to back up an existing database (step 4), so it is not checked here
+# mysqldump.exe is only needed to back up an existing database (step 5), so it is not checked here
 $mysqlDumpExe = $null
 if ($mysqlExe) {
     $besideMysql = Join-Path (Split-Path $mysqlExe -Parent) 'mysqldump.exe'
@@ -467,9 +771,9 @@ if ($mysqlExe) {
 # Step 2: MySQL Windows service running
 # ---------------------------------------------------------------------------
 if ($SkipService) {
-    Write-Step "2/8 Checking MySQL service (skipped - DICOM_SKIP_SERVICE_CHECK=1)"
+    Write-Step "2/9 Checking MySQL service (skipped - DICOM_SKIP_SERVICE_CHECK=1)"
 } else {
-    Write-Step "2/8 Checking MySQL Windows service"
+    Write-Step "2/9 Checking MySQL Windows service"
     $svc = Get-Service -ErrorAction SilentlyContinue | Where-Object { $_.Name -like '*mysql*' -or $_.DisplayName -like '*mysql*' } | Select-Object -First 1
 
     if (-not $svc) {
@@ -492,7 +796,7 @@ if ($SkipService) {
 # ---------------------------------------------------------------------------
 # Step 3: MySQL connectivity, existing database and backups
 # ---------------------------------------------------------------------------
-Write-Step "3/8 Checking MySQL connectivity, existing database and backups"
+Write-Step "3/9 Checking MySQL connectivity, existing database and backups"
 
 $connected = $false
 $dbExists = $false
@@ -543,7 +847,7 @@ if (-not $mysqlExe) {
             # The COUNT(*) row, skipping any other line mysql.exe writes (warnings go to the same output)
             $dbExists = "$($dbCheck.Output | Where-Object { $_ -match '^\s*\d+\s*$' } | Select-Object -First 1)".Trim() -eq '1'
             if ($dbExists) {
-                Write-Warn "Database '$DbName' already exists. It will be backed up in full and then updated - it is not dropped."
+                Write-Warn "Database '$DbName' already exists. It will be backed up in full and then updated."
             } else {
                 Write-Ok "Database '$DbName' does not exist yet."
                 $backups = Get-Backups
@@ -559,34 +863,210 @@ if (-not $mysqlExe) {
 }
 
 # ---------------------------------------------------------------------------
-# Step 4: Back up the existing database, or restore the chosen backup
+# Step 4: CARE server URL, then the CARE API token, in the config files next to the exe. Asked only
+# once MySQL accepted the password, as the later steps need it, and saved in step 5 once it is settled
+# what happens to the previous server's data.
 # ---------------------------------------------------------------------------
-# $dbReady: schema.sql / care_tables.sql may run. False when the backup or the restore failed,
-# so nothing more is changed (the root password included, so a re-run uses the same one).
-$dbReady = $false
-$restoreOk = $false
+$settingsChanged = $false
+$currentUrl = $null
+$newUrl = $null
+$newApiKey = $null
+$urlSaved = $false
+$configDir = Get-ConfigDir
+$configFound = @($CareConfigFiles | Where-Object { $configDir -and (Test-Path -LiteralPath (Join-Path $configDir $_.File) -PathType Leaf) })
+Write-Step "4/9 Setting the CARE server URL and API token$(if (-not $connected) { ' (skipped - not connected to MySQL, see step 3)' })"
 if (-not $connected) {
-    Write-Step "4/8 Backing up or restoring the database (skipped - not connected, see step 3)"
-} elseif ($dbExists) {
-    Write-Step "4/8 Backing up the existing database $DbName"
-    $dbReady = Backup-Database
-} elseif ($restoreFrom) {
-    Write-Step "4/8 Restoring database $DbName from backup $($restoreFrom.Name)"
-    $restoreOk = Restore-Database $restoreFrom
-    $dbReady = $restoreOk
+    Write-Info "The CARE server URL and API token were not changed. Fix the MySQL connection and re-run Initializer.bat."
+} elseif ($configFound.Count -eq 0) {
+    Write-Fail "The DICOM Enabler config files were not found$(if ($configDir) { " in $configDir" })." `
+        "Run Initializer.bat from the scripts folder of the extracted build, or set DICOM_INSTALL_DIR to the folder containing CARE_DICOM_Enabler.exe."
 } else {
-    Write-Step "4/8 Backing up or restoring the database (skipped - fresh setup)"
-    $dbReady = $true
+    $urls = @()
+    $apiKeys = @()
+    foreach ($c in $configFound) {
+        try {
+            $xml = Read-XmlFile (Join-Path $configDir $c.File)
+            $urls += Get-AppSetting $xml $c.Url
+            $apiKeys += Get-AppSetting $xml $c.ApiKey
+        } catch {
+            Write-Warn "Could not read $($c.File): $($_.Exception.Message)"
+        }
+    }
+    $urls = @($urls | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('/') } | Select-Object -Unique)
+    $apiKeys = @($apiKeys | Where-Object { $_ } | Select-Object -Unique)
+    $currentUrl = if ($urls.Count -gt 0) { $urls[0] } else { $null }
+    $currentApiKey = if ($apiKeys.Count -gt 0) { $apiKeys[0] } else { $null }
+    if ($urls.Count -gt 1) { Write-Warn "The config files have different server URLs: $($urls -join ', '). All of them will be set to the one chosen here." }
+    if ($apiKeys.Count -gt 1) { Write-Warn "The config files have different API tokens. All of them will be set to the same one." }
+
+    # Server URL: mandatory. One already set is shown and kept unless the user chooses to change it.
+    $newUrl = $null
+    if ($env:DICOM_CARE_URL) {
+        $newUrl = ConvertTo-CareUrl $env:DICOM_CARE_URL
+        if (-not $newUrl) {
+            Write-Fail "DICOM_CARE_URL is not a usable URL. Nothing was changed." "Set it to the CARE server URL, e.g. https://care.example.org, or clear it to be asked."
+            exit 1
+        }
+        Write-Info "Using the server URL in DICOM_CARE_URL."
+    } else {
+        if ($currentUrl) {
+            Write-Info "Current CARE server URL: $currentUrl"
+            if (-not (Read-YesNo "  Change it? [y/N]")) { $newUrl = $currentUrl }
+        } else {
+            Write-Info "No CARE server URL is set. It is required."
+        }
+        while (-not $newUrl) {
+            $entered = "$(Read-Host '  CARE server URL (e.g. https://care.example.org)')".Trim()
+            if ($entered) {
+                $newUrl = ConvertTo-CareUrl $entered
+            } elseif ([Console]::IsInputRedirected) {
+                # Nobody to ask again
+                Write-Fail "No CARE server URL was given. Nothing was changed." "Set DICOM_CARE_URL, or run Initializer.bat in a console window."
+                exit 1
+            } else {
+                Write-Host "  The CARE server URL is required." -ForegroundColor Yellow
+            }
+        }
+    }
+    if ($newUrl -like 'http://*') { Write-Warn "$newUrl is not https: the service token and patient data are sent unencrypted." }
+
+    # API token (static API key): mandatory too, but one already set is never shown
+    $newApiKey = $null
+    if ($env:DICOM_STATIC_API_KEY) {
+        $newApiKey = ConvertTo-ServiceToken $env:DICOM_STATIC_API_KEY
+        if (-not $newApiKey) {
+            Write-Fail "DICOM_STATIC_API_KEY is not a usable token. Nothing was changed." "Set it to the server's CARE_RADIOLOGY_WEBHOOK_SECRET, or clear it to be asked."
+            exit 1
+        }
+        Write-Info "Using the API token in DICOM_STATIC_API_KEY."
+    } else {
+        if ($currentApiKey) {
+            Write-Info "A CARE API token is already set (not shown)."
+            if (-not (Read-YesNo "  Replace it? [y/N]")) { $newApiKey = $currentApiKey }
+        } else {
+            Write-Info "No CARE API token (CARE_RADIOLOGY_WEBHOOK_SECRET on the CARE server) is set. It is required."
+        }
+        while (-not $newApiKey) {
+            $entered = "$(Read-MaskedInput '  New CARE API token (hidden): ')".Trim()
+            if ($entered) {
+                $newApiKey = ConvertTo-ServiceToken $entered
+            } elseif ([Console]::IsInputRedirected) {
+                Write-Fail "No CARE API token was given. Nothing was changed." "Set DICOM_STATIC_API_KEY, or run Initializer.bat in a console window."
+                exit 1
+            } else {
+                Write-Host "  The CARE API token is required." -ForegroundColor Yellow
+            }
+        }
+    }
+    $serviceDir = if ($env:DICOM_INSTALL_DIR) { $null } else { Get-InstallDir }
+    if ($serviceDir -and [IO.Path]::GetFullPath($serviceDir).TrimEnd('\') -ine [IO.Path]::GetFullPath($configDir).TrimEnd('\')) {
+        Write-Warn "The installed services run from another folder ($serviceDir), whose settings were not changed. Reinstall the services from the app in $configDir, or run Initializer.bat from that folder."
+    }
 }
 
 # ---------------------------------------------------------------------------
-# Step 5: Create / update tables. Both files only add what is missing (IF NOT EXISTS,
+# Step 5: Back up the existing database, or restore the chosen backup
+# ---------------------------------------------------------------------------
+# $dbReady: schema.sql / care_tables.sql may run. False when the services could not be stopped,
+# or the backup or the restore failed,
+# so nothing more is changed (the root password included, so a re-run uses the same one).
+$dbReady = $false
+$restoreOk = $false
+$script:StoppedServices = @()
+if (-not $connected) {
+    Write-Step "5/9 Backing up or restoring the database (skipped - not connected, see step 3)"
+} else {
+    if ($dbExists) {
+        Write-Step "5/9 Stopping the services and backing up the existing database $DbName"
+    } elseif ($restoreFrom) {
+        Write-Step "5/9 Stopping the services and restoring database $DbName from backup $($restoreFrom.Name)"
+    } else {
+        Write-Step "5/9 Stopping the services (no database to back up or restore - fresh setup)"
+    }
+    if (Stop-Enabler) {
+        if ($dbExists) {
+            $dbReady = Backup-Database
+        } elseif ($restoreFrom) {
+            $restoreOk = Restore-Database $restoreFrom
+            $dbReady = $restoreOk
+        } else {
+            $dbReady = $true
+        }
+    }
+}
+
+# The CARE server chosen in step 4: settle what happens to another server's data, then save
+if ($newUrl) {
+    $saveUrl = $newUrl
+    $action = $null
+    $ownerKnown = $true
+    if ($dbReady -and ($dbExists -or $restoreOk)) {
+        # Only the recorded URL says whose data this is. The build's own URL does not: the database may
+        # come from an older install or backup of another server. Not recorded = unknown, so ask.
+        $previousUrl = (Get-DbValue "SELECT config_value FROM $DbName.care_config WHERE config_key = '$ServerUrlKey';").TrimEnd('/')
+        $stayUrl = if ($previousUrl) { $previousUrl } else { $currentUrl }
+        $serverData = @(Get-ServerDataSummary)
+        if ($newUrl -ine $previousUrl -and $serverData.Count -gt 0) {
+            $backupPath = if ($restoreOk) { $restoreFrom.FullName } else { $BackupDir }
+            $action = Select-HostChangeAction $previousUrl $newUrl $serverData $backupPath
+            if ($action -eq 'cancel') {
+                Write-Warn "The CARE server was not changed and no data was deleted."
+                $saveUrl = $stayUrl
+                $ownerKnown = [bool]$previousUrl
+            }
+        }
+    } elseif (-not $dbReady -and $newUrl -ine $currentUrl) {
+        # The database could not be checked for another server's data
+        Write-Fail "The new CARE server URL was not saved, because the database is not ready (see the messages above)." "Fix the database problem and re-run Initializer.bat."
+        $saveUrl = $currentUrl
+    }
+    # Kept values are written too, so every file ends up with the same ones
+    $saved = Save-CareSettings $configDir $saveUrl $newApiKey
+    if ($saved.Ok -and $action -eq 'clean') {
+        # Only once the new server is saved: a failed save must not cost the data
+        $running = @(try { Get-RunningEnabler } catch { "unknown ($($_.Exception.Message))" })
+        $drop = if ($running.Count -gt 0) {
+            # Started again by someone since the backup, so it may be missing their latest records
+            @{ ExitCode = 1; Output = @("started again after the backup: $($running -join ', ')") }
+        } else {
+            Invoke-MySql "DROP DATABASE $DbName;"
+        }
+        if ($drop.ExitCode -eq 0) {
+            Write-Ok "Database '$DbName' cleaned. New tables are created in the next step."
+            # The restored backup's SCP / FailedSCP files are the previous server's as well
+            $restoreFrom = $null
+        } else {
+            Write-Fail "Could not clean '$DbName': $($drop.Output | Select-Object -First 1). The CARE server URL was not changed." "Make sure the app and services are stopped and nothing else is connected to the database, then re-run Initializer.bat."
+            Undo-CareSettings $saved.Written
+            $saveUrl = $stayUrl
+            $ownerKnown = [bool]$previousUrl
+            $saved = Save-CareSettings $configDir $saveUrl $newApiKey
+        }
+    } elseif ($saved.Ok -and $action -eq 'keep') {
+        Write-Warn "Kept the existing data. It will be used with $saveUrl."
+    }
+    $settingsChanged = $saved.Written.Count -gt 0
+    $newUrl = $saveUrl
+    # The URL is recorded in care_config (step 6) only when every config file has it, and never for
+    # data whose server the user has not confirmed: the next run then asks again
+    $urlSaved = $saved.Ok -and $newUrl -and $ownerKnown
+    if (-not $saved.Ok) {
+        Write-Warn "The CARE server URL and API token were not changed, and no data was deleted."
+    } elseif ($newUrl) {
+        Write-Info "CARE server URL in use: $newUrl"
+    } else {
+        Write-Warn "No CARE server URL is set: re-run Initializer.bat to set it."
+    }
+}
+
+# ---------------------------------------------------------------------------
+# Step 6: Create / update tables. Both files only add what is missing (IF NOT EXISTS,
 # INSERT IGNORE), so an existing or restored database keeps its tables and rows.
 # ---------------------------------------------------------------------------
 if (-not $dbReady) {
-    Write-Step "5/8 Creating/updating database tables (skipped - see step $(if ($connected) { 4 } else { 3 }))"
+    Write-Step "6/9 Creating/updating database tables (skipped - see step $(if ($connected) { 5 } else { 3 }))"
 } else {
-    Write-Step "5/8 Creating/updating database tables"
+    Write-Step "6/9 Creating/updating database tables"
     $schemaPath = Join-Path $PSScriptRoot 'schema.sql'
     if (-not (Test-Path $schemaPath)) {
         Write-Fail "schema.sql was not found next to Initializer.ps1 ($schemaPath)." "Restore Emulator\schema.sql from source control."
@@ -607,6 +1087,14 @@ if (-not $dbReady) {
                 } else {
                     Write-Ok "CARE tables are ready: care_service_request, care_patient, care_worklist, care_sync_upload, care_config, care_devices."
                     $careTablesOk = $true
+                    if ($urlSaved) {
+                        # Which server the data belongs to, for the check in step 5 of a later run
+                        $urlSql = $newUrl.Replace('\', '\\').Replace("'", "''")
+                        $recordUrl = Invoke-MySql "UPDATE $DbName.care_config SET config_value = '$urlSql' WHERE config_key = '$ServerUrlKey';"
+                        if ($recordUrl.ExitCode -ne 0) {
+                            Write-Fail "Could not record the CARE server URL in care_config: $($recordUrl.Output | Select-Object -First 1)" "Re-run Initializer.bat."
+                        }
+                    }
                 }
             }
         }
@@ -614,14 +1102,14 @@ if (-not $dbReady) {
 }
 
 # ---------------------------------------------------------------------------
-# Step 6: Restore the SCP / FailedSCP folders of the chosen backup, merged into what is there
+# Step 7: Restore the SCP / FailedSCP folders of the chosen backup, merged into what is there
 # ---------------------------------------------------------------------------
 if (-not $restoreFrom) {
-    Write-Step "6/8 Restoring SCP / FailedSCP folders (skipped - no backup restored)"
+    Write-Step "7/9 Restoring SCP / FailedSCP folders (skipped - no backup restored)"
 } elseif (-not $restoreOk) {
-    Write-Step "6/8 Restoring SCP / FailedSCP folders (skipped - the database restore failed, see step 4)"
+    Write-Step "7/9 Restoring SCP / FailedSCP folders (skipped - the database restore failed, see step 5)"
 } else {
-    Write-Step "6/8 Restoring SCP / FailedSCP folders from backup $($restoreFrom.Name)"
+    Write-Step "7/9 Restoring SCP / FailedSCP folders from backup $($restoreFrom.Name)"
     # Target folders: as configured in the restored care_config, else the defaults under the install folder
     $configuredFolders = @{}
     $configQuery = Invoke-MySql "SELECT config_key, config_value FROM $DbName.care_config WHERE config_key IN ('scp_folder', 'failed_scp_folder');"
@@ -658,13 +1146,13 @@ if (-not $restoreFrom) {
 }
 
 # ---------------------------------------------------------------------------
-# Step 7: this facility's CARE service-account token, stored encrypted for this machine. Before the
-# password change in step 8, which would lock out the mysql calls made here.
+# Step 8: this facility's CARE service-account token, stored encrypted for this machine. Before the
+# password change in step 9, which would lock out the mysql calls made here.
 # ---------------------------------------------------------------------------
 if (-not $careTablesOk) {
-    Write-Step "7/8 Setting the CARE service token (skipped - the CARE tables are not ready, see step 5)"
+    Write-Step "8/9 Setting the CARE service token (skipped - the CARE tables are not ready, see step 6)"
 } else {
-    Write-Step "7/8 Setting the CARE service token"
+    Write-Step "8/9 Setting the CARE service token"
     $tokenQuery = Invoke-MySql "SELECT IFNULL(config_value, '') FROM $DbName.care_config WHERE config_key = '$ServiceTokenKey';"
     if ($tokenQuery.ExitCode -ne 0) {
         Write-Fail "Could not read $ServiceTokenKey from care_config: $($tokenQuery.Output | Select-Object -First 1)" "Re-run Initializer.bat."
@@ -728,14 +1216,14 @@ if (-not $careTablesOk) {
 }
 
 # ---------------------------------------------------------------------------
-# Step 8: root password, set to 'care' (DICOM_MYSQL_NEW_PWD) whatever it was. Runs last: every
+# Step 9: root password, set to 'care' (DICOM_MYSQL_NEW_PWD) whatever it was. Runs last: every
 # mysql call above authenticates with the password accepted in step 3, so changing it any earlier
 # would lock out the remaining steps.
 # ---------------------------------------------------------------------------
 if (-not $dbReady) {
-    Write-Step "8/8 Setting the MySQL root password (skipped - see step $(if ($connected) { 4 } else { 3 }))"
+    Write-Step "9/9 Setting the MySQL root password (skipped - see step $(if ($connected) { 5 } else { 3 }))"
 } else {
-    Write-Step "8/8 Setting the MySQL root password"
+    Write-Step "9/9 Setting the MySQL root password"
     $alterSql = "ALTER USER 'root'@'localhost' IDENTIFIED BY '$NewPwd'; FLUSH PRIVILEGES;"
     & $mysqlExe @mysqlArgs -e $alterSql
     if ($LASTEXITCODE -ne 0) {
@@ -750,10 +1238,20 @@ if ($script:HadFailure) {
     Write-Host "======================================================" -ForegroundColor Yellow
     Write-Host " Setup finished with failures - see [FAIL] lines above" -ForegroundColor Yellow
     Write-Host "======================================================" -ForegroundColor Yellow
-    exit 1
 } else {
     Write-Host "========================" -ForegroundColor Green
     Write-Host " Setup complete!" -ForegroundColor Green
     Write-Host "========================" -ForegroundColor Green
-    exit 0
 }
+if ($settingsChanged -or $script:StoppedServices.Count -gt 0) {
+    Write-Host ""
+    if ($script:StoppedServices.Count -gt 0) { Write-Host " ACTION NEEDED: the services were stopped and must be started again." -ForegroundColor Yellow }
+    else { Write-Host " ACTION NEEDED: the CARE server URL or API token was changed." -ForegroundColor Yellow }
+    Write-Host "   1. Open the DICOM Enabler app as administrator (close it first if it is open)." -ForegroundColor Yellow
+    Write-Host "   2. Click Start Services (Stop Services first if any is still running)." -ForegroundColor Yellow
+    # The app starts only services with its own names
+    $otherServices = @($script:StoppedServices | Where-Object { $ServiceNames -notcontains $_ })
+    if ($otherServices.Count -gt 0) { Write-Host "   3. Start these from services.msc, the app does not: $($otherServices -join ', ')" -ForegroundColor Yellow }
+    Write-Host " Until then no scans are received or uploaded." -ForegroundColor Yellow
+}
+if ($script:HadFailure) { exit 1 } else { exit 0 }

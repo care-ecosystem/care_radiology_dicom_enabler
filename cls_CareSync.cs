@@ -138,7 +138,7 @@ namespace Plexus_DICOM_Enabler
             if (string.IsNullOrWhiteSpace(facilityId))
                 error = "no facility is selected in the Configuration tab.";
             else if (baseUrl == string.Empty)
-                error = "The CARE server url is not set.";
+                error = "The CARE server url is not set. Run Initializer.bat as administrator to set it, then reopen the app.";
             else if (!ucls_ServiceToken.TryGetAuthorizationHeader(Global._applicationPath, out apiKey, out string tokenError))
                 error = tokenError;
             if (error != null)

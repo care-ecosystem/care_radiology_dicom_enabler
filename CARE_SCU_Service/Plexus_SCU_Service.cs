@@ -122,7 +122,7 @@ namespace Plexus_SCU_Service
 
                 if (string.IsNullOrWhiteSpace(careBackendURL))
                 {
-                    ReportProblem(CycleProblemKey, "Not uploading: the CARE server url is not set");
+                    ReportProblem(CycleProblemKey, "Not uploading: the CARE server url is not set. Run Initializer.bat as administrator to set it");
                     return;
                 }
                 // The service-account token, decrypted for this cycle only (see ucls_ServiceToken)
