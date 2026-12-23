@@ -258,6 +258,13 @@ namespace Worklist_SCP.Model
                 return false;
             }
 
+            string baseUrl = ConfigurationManager.AppSettings["careBaseUrl"];
+            if (string.IsNullOrWhiteSpace(baseUrl))
+            {
+                failure = "the CARE server url is not set. Run Initializer.bat as administrator to set it";
+                return false;
+            }
+
             string lastError = null;
             Action<string, bool> writeToLog = (message, isInfo) =>
             {
@@ -289,7 +296,7 @@ namespace Worklist_SCP.Model
                 }
                 bool ok = ucls_CareWorklist.RefreshCareWorklist(
                     objDal,
-                    ConfigurationManager.AppSettings["careBaseUrl"] ?? string.Empty,
+                    baseUrl,
                     authorization,
                     WorklistServer.GetConfigSetting("care_from_date", "careFromDate"),
                     facilityId,

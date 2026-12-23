@@ -22,6 +22,9 @@ name: Build CARE DICOM Enabler
 #                                  the run executes in (see below)
 #   3. workflow default          - for the variables listed below
 #   4. App.config committed value
+# CARE_BASE_URL is optional: when nothing supplies it the build ships with a
+# blank URL (never the committed staging one) and scripts\Initializer.bat asks
+# for it on the machine. Initializer.bat can also change a baked URL / API token.
 #
 # Environments (Settings > Environments):
 #   staging   used by push/PR to main and plain vX.Y.Z tags (e.g. v0.0.1 ->
@@ -40,7 +43,7 @@ name: Build CARE DICOM Enabler
 #     CARE_API_TOKEN   the radiology plugin API token
 #
 #   Variables (printed in the log, so not secrets):
-#     CARE_BASE_URL                   e.g. https://care.example.org  (no workflow default)
+#     CARE_BASE_URL                   e.g. https://care.example.org  (optional, no workflow default)
 #     CARE_FROM_DATE                  default 2026-11-11 00:00:00  (worklist from date)
 #     CARE_MAX_UPLOAD_RETRIES         default 10  (upload retries before FailedSCP)
 #     CARE_WORKLIST_REFRESH_START     default 30  (seconds after start before the first worklist fetch)
@@ -106,12 +109,12 @@ on:
         default: true
         type: boolean
       care_server_url:
-        description: 'CARE Server URL (baked into EXE)'
+        description: 'CARE Server URL (optional)'
         required: false
         default: ''
         type: string
       care_api_token:
-        description: 'CARE API Token (baked into EXE)'
+        description: 'CARE API Token (optional)'
         required: false
         default: ''
         type: string
@@ -259,7 +262,7 @@ jobs:
             if ($value -eq '') {
               $status = 'NOT SET'
               $source = '-'
-              $shown  = '(App.config default)'
+              $shown  = if ($s.Name -eq 'CARE_BASE_URL') { '(blank - set with Initializer.bat)' } else { '(App.config default)' }
               if ($s.Kind -eq 'secret') { $missingSecrets += $s.Name }
             } else {
               $status = 'set'
@@ -338,6 +341,9 @@ jobs:
 
           # Keys whose values are credentials: log a length, never the value.
           $secretKeys = @('careToken', 'staticAPIKey', 'jwtToken')
+          # Blanked when not supplied, so a build without a URL cannot send
+          # patient data to the committed staging server.
+          $urlKeys = @('careBaseUrl', 'careBackendURL', 'authURL')
 
           function Update-ConfigFile([string]$path, [hashtable]$settings) {
             if (-not (Test-Path $path)) {
@@ -352,7 +358,7 @@ jobs:
 
             foreach ($key in $settings.Keys) {
               $value = $settings[$key]
-              if ([string]::IsNullOrEmpty($value)) { continue }
+              if ([string]::IsNullOrEmpty($value) -and $urlKeys -notcontains $key) { continue }
 
               $node = $adds | Where-Object key -eq $key
               if ($null -eq $node) {
@@ -360,13 +366,13 @@ jobs:
                 continue
               }
 
-              $node.value = $value
+              $node.value = "$value"
               $applied++
 
               if ($secretKeys -contains $key) {
                 Write-Output "  - $key = (set, $($value.Length) chars)"
               } else {
-                Write-Output "  - $key = $value"
+                Write-Output "  - $key = $(if ($value) { $value } else { '(blank - set with Initializer.bat)' })"
               }
             }
 
@@ -412,7 +418,11 @@ jobs:
           }
 
           Write-Output ""
-          Write-Output "All CARE settings baked in - every service now targets the same server."
+          if ($serverUrl) {
+            Write-Output "All CARE settings baked in - every service now targets the same server."
+          } else {
+            Write-Output "::notice::No CARE server URL supplied - this build has none. Set it with scripts\Initializer.bat after extracting."
+          }
 
           # A wrong token is invisible until a modality issues a C-FIND and the
           # worklist comes back empty, because the .NET client swallows the HTTP
@@ -459,6 +469,8 @@ jobs:
             Write-Output "  - Backend Mode: $backend (CARE Server, fixed)"
             if ($serverUrl -ne '') {
               Write-Output "  - Server URL: $serverUrl"
+            } else {
+              Write-Output "  - Server URL: (blank - set with Initializer.bat)"
             }
           } else {
             Write-Output ""
@@ -510,17 +522,16 @@ jobs:
           # connectString / uname / pwd are deliberately NOT rewritten: they are
           # AES-encrypted and the workflow holds no plaintext to re-encrypt.
           # Regenerate them locally with the GenerateConnectionString project.
-          if ($env:CARE_BASE_URL) {
-            $cfgPath = "$binPath\cfg\common.cfg"
-            [xml]$cfg = Get-Content $cfgPath
-            $node = $cfg.SelectSingleNode('/configurations/authURL')
-            if ($node) {
-              $node.InnerText = "$($env:CARE_BASE_URL.TrimEnd('/'))/api/token/"
-              $cfg.Save((Resolve-Path $cfgPath).Path)
-              Write-Output "  - cfg\common.cfg authURL = $($node.InnerText)"
-            } else {
-              Write-Warning "  authURL element absent from common.cfg - skipped"
-            }
+          # Blank when no URL was supplied; Initializer.bat fills it in.
+          $cfgPath = "$binPath\cfg\common.cfg"
+          [xml]$cfg = Get-Content $cfgPath
+          $node = $cfg.SelectSingleNode('/configurations/authURL')
+          if ($node) {
+            $node.InnerText = if ($env:CARE_BASE_URL) { "$($env:CARE_BASE_URL.TrimEnd('/'))/api/token/" } else { '' }
+            $cfg.Save((Resolve-Path $cfgPath).Path)
+            Write-Output "  - cfg\common.cfg authURL = $($node.InnerText)"
+          } else {
+            Write-Warning "  authURL element absent from common.cfg - skipped"
           }
 
       - name: Set short SHA and artifact name

@@ -17,7 +17,7 @@ Flow: CARE order → device worklist query → acquire → C-STORE → `./SCP` �
 1. Install **MySQL** (root password `care`, or note your own).
 2. Download the ZIP from the [Releases page](https://github.com/care-ecosystem/care_radiology_dicom_enabler/releases) and extract it (right-click → **Properties** → **Unblock** first if Windows marks it blocked).
 3. Create two empty folders next to the EXE: `SCP` and `FAILED_SCP`.
-4. Run `scripts\Initializer.bat` **as administrator** to create the local database. When asked, paste the facility's **CARE service-account token** (input is hidden). It is stored encrypted for this machine only. To set or replace it later, use **Configuration** → **CARE Settings** → **Service Account Token** → **Submit** (or re-run the Initializer); the saved token is never shown again, only `********`.
+4. Run `scripts\Initializer.bat` **as administrator** to configure the CARE server and create the local database. It first asks for the **CARE server URL** (one already set is shown and you can keep or change it) and the **CARE API token** (static API key; one already set is never shown, only offered for replacement). Both must be entered when not set. Then, when asked, paste the facility's **CARE service-account token** (input is hidden). It is stored encrypted for this machine only. To set or replace it later, use **Configuration** → **CARE Settings** → **Service Account Token** → **Submit** (or re-run the Initializer); the saved token is never shown again, only `********`. The same build works with any CARE server: re-run the Initializer at any time to change the URL or API token. When the URL changes, the local database still holds the previous server's data: after an automatic full backup, the Initializer asks whether to **clean** it (type the MySQL password to confirm; close the app and stop the services first), **keep** it, or **cancel** the change. Then reopen the app and use **Stop Services** → **Start Services** to apply it.
 5. Run `CARE_DICOM_Enabler.exe` **as administrator** → **Configuration** tab → select the **Facility** (the list shows the facilities the service-account token can access) and the **DICOM Enabler** → **Save**.
 6. **Install Services**, then **Start Services**. Check the **Log** tab for errors.
 
@@ -31,7 +31,7 @@ Full step-by-step with screenshots, troubleshooting and DCMTK test commands: **[
 **[v0.0.2](https://github.com/care-ecosystem/care_radiology_dicom_enabler/releases/tag/v0.0.2)** (pre-release, staging) — asset `CARE_DICOM_Enabler-v0.0.2.zip`.
 Debug builds can fetch the full worklist without device linkage ([#75](https://github.com/care-ecosystem/care_radiology_dicom_enabler/pull/75)) · [full changelog](https://github.com/care-ecosystem/care_radiology_dicom_enabler/compare/v0.0.1...v0.0.2).
 
-Releases are cut by pushing a tag; the CARE server URL and static API key for that environment are baked into the build:
+Releases are cut by pushing a tag; the CARE server URL and static API key for that environment, when set, are baked into the build. Both are optional: without a URL the build ships with a blank one and `Initializer.bat` asks for it. `Initializer.bat` can change either on the machine:
 
 ```
 git tag v0.0.3    && git push origin v0.0.3      # -> staging release
@@ -45,9 +45,9 @@ git tag jh-v1.0.0 && git push origin jh-v1.0.0   # -> built with the "jh" enviro
 
 - Visual Studio 2019 or later, .NET Framework 4.7.2, run as Administrator
 - `nuget restore CARE_DICOM_Enabler.sln` then build `CARE_DICOM_Enabler.sln` (fo-dicom, MySql.Data, Serilog, MaterialSkin.2 — see `packages.config`)
-- CARE settings live in each service's `App.config` (`careBaseUrl`, static API key in `careToken` / `staticAPIKey`); the service-account token is set by `Initializer.bat` or the **Service Account Token** field in the Configuration tab; the UI's **Configuration** tab writes the rest to `cfg/common.cfg` and the `care_config` table
+- CARE settings live in each service's `App.config` (server URL in `careBaseUrl` / `careBackendURL`, static API key in `careToken` / `staticAPIKey`), and `Initializer.bat` changes them in the built `.exe.config` files; the service-account token is set by `Initializer.bat` or the **Service Account Token** field in the Configuration tab; the UI's **Configuration** tab writes the rest to `cfg/common.cfg` and the `care_config` table
 
-CI (`.github/workflows/build.yml`) builds on every push/PR to `main` and on tags, and can be run manually with overrides for build configuration, platform, CARE server URL/token, worklist from-date, refresh interval, upload retries and the scan-completed wait (`CARE_SCAN_COMPLETED_WAIT_SECONDS`, seconds after a study's last upload before COMPLETED is sent to CARE). Values resolve as: manual input → environment secret/var → workflow default → committed `App.config`.
+CI (`.github/workflows/build.yml`) builds on every push/PR to `main` and on tags, and can be run manually with overrides for build configuration, platform, CARE server URL/token, worklist from-date, refresh interval, upload retries and the scan-completed wait (`CARE_SCAN_COMPLETED_WAIT_SECONDS`, seconds after a study's last upload before COMPLETED is sent to CARE). Values resolve as: manual input → environment secret/var → workflow default → committed `App.config` (except the CARE server URL, which is left blank when not supplied).
 
 ## Know more
 
