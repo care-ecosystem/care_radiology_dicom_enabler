@@ -31,8 +31,10 @@ and the CARE API token (static API key) and writes them to the config files next
 CARE_DICOM_Enabler.exe, so one build can be used with any CARE server.
 A value already set is kept unless you choose to change it (the URL is shown, the API token never is);
 one that is not set must be entered. When the database holds data of another CARE server, the user
-chooses, after the backup, to clean it (the MySQL password must be typed), to keep it, or to stay on the previous server. The URL is saved only after that choice.
-care_config care_server_url records which server the data belongs to.
+chooses, after the backup, to clean it (the MySQL password must be typed), to keep it, or
+to stay on the previous server. The URL is saved only after that choice.
+care_config care_server_url records which server the data belongs to. When it is not recorded yet
+(a database or backup from an older version), the user is asked once, even if the URL is unchanged.
 
 The services are stopped before the backup, and the user is asked to close the app, so nothing is saved
 to the database after it. They are not started again: a message at the end reminds the user to do it.
@@ -81,6 +83,9 @@ $ServerUrlKey = 'care_server_url'
 $AppProcessNames = @('CARE_DICOM_Enabler', 'Plexus_DICOM_Enabler')
 # Names the app installs the services under (uctrl_ServerManager.cs)
 $ServiceNames = @('Care MWL SCP Service', 'Care Store SCP Service', 'Care Store SCU Service')
+# The services' exe names (AssemblyName). Their ProjectInstaller registers other service names
+# (CARE_MWL_Service, ...), so installed services are found by the exe they run: Get-EnablerServices
+$ServiceProcessNames = @('CARE_MWL_Service', 'CARE_StoreSCP_Service', 'CARE_SCU_Service', 'Plexus_Auth_Service')
 
 $script:HadFailure = $false
 $careTablesOk = $false
@@ -257,16 +262,20 @@ function Restore-Database {
     return $false
 }
 
+# The installed DICOM Enabler services (Win32_Service), under whatever name they were registered:
+# those running one of the service exes, or named as the app names them
+function Get-EnablerServices {
+    $exePattern = '(^|[\\/"])(' + ($ServiceProcessNames -join '|') + ')\.exe'
+    Get-CimInstance -ClassName Win32_Service -ErrorAction Stop |
+        Where-Object { $_.PathName -match $exePattern -or $ServiceNames -contains $_.Name }
+}
+
 # Install folder, for the default SCP / FailedSCP folders: DICOM_INSTALL_DIR, then the installed
 # services, then the folder above this script (bin\<Config>\scripts\..) when it holds the exe.
 function Get-InstallDir {
     if ($env:DICOM_INSTALL_DIR) { return $env:DICOM_INSTALL_DIR }
-    foreach ($name in $ServiceNames) {
-        $svcInfo = Get-CimInstance -ClassName Win32_Service -Filter "Name='$name'" -ErrorAction SilentlyContinue
-        if ($svcInfo -and $svcInfo.PathName) {
-            $exePath = if ($svcInfo.PathName -match '^"([^"]+)"') { $Matches[1] } else { ($svcInfo.PathName -split ' ')[0] }
-            return (Split-Path $exePath -Parent)
-        }
+    foreach ($svcInfo in @(try { Get-EnablerServices } catch { })) {
+        if ($svcInfo.PathName -match '^\s*"?(.+?\.exe)') { return (Split-Path $Matches[1] -Parent) }
     }
     $parent = Split-Path $PSScriptRoot -Parent
     if ($parent -and (Test-Path -LiteralPath (Join-Path $parent 'CARE_DICOM_Enabler.exe'))) { return $parent }
@@ -622,39 +631,46 @@ function Get-PendingScpFiles {
     }
 }
 
-# The app and services that are running
+# What is running: services by name, and the app's and services' processes (a service exe can also run
+# on its own, or outlive its service for a moment)
 function Get-RunningEnabler {
-    Get-Process -Name $AppProcessNames -ErrorAction SilentlyContinue | ForEach-Object { "$($_.ProcessName).exe" }
-    $ServiceNames | Where-Object { $svc = Get-Service -Name $_ -ErrorAction SilentlyContinue; $svc -and $svc.Status -ne 'Stopped' }
+    Get-EnablerServices | Where-Object { $_.State -ne 'Stopped' } | ForEach-Object { $_.Name }
+    Get-Process -Name ($AppProcessNames + $ServiceProcessNames) -ErrorAction SilentlyContinue |
+        ForEach-Object { "$($_.ProcessName).exe" } | Select-Object -Unique
 }
 
 # Stops the services and has the user close the app before the database is backed up, so nothing is
 # saved to it after the backup. They stay stopped: the user starts them at the end. Returns $false when
-# something is still running; the database is then left as it is.
+# something is still running, or that cannot be checked; the database is then left as it is.
 function Stop-Enabler {
-    foreach ($name in $ServiceNames) {
-        $svc = Get-Service -Name $name -ErrorAction SilentlyContinue
-        if (-not $svc -or $svc.Status -eq 'Stopped') { continue }
-        Write-Host "  Stopping '$name'..."
-        try {
-            Stop-Service -Name $name -Force -ErrorAction Stop
-            $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
-            Write-Ok "'$name' stopped."
-            $script:ServicesStopped = $true
-        } catch {
-            Write-Fail "Could not stop '$name': $($_.Exception.Message). The database was not changed." "Stop it from services.msc, then re-run Initializer.bat."
-            return $false
+    try {
+        foreach ($name in @(Get-EnablerServices | Where-Object { $_.State -ne 'Stopped' } | ForEach-Object { $_.Name })) {
+            Write-Host "  Stopping '$name'..."
+            try {
+                Stop-Service -Name $name -Force -ErrorAction Stop
+                (Get-Service -Name $name -ErrorAction Stop).WaitForStatus('Stopped', [TimeSpan]::FromSeconds(60))
+                Write-Ok "'$name' stopped."
+                $script:StoppedServices += $name
+            } catch {
+                Write-Fail "Could not stop '$name': $($_.Exception.Message). The database was not changed." "Stop it from services.msc, then re-run Initializer.bat."
+                return $false
+            }
         }
-    }
-    while ($true) {
-        $running = @(Get-RunningEnabler)
-        if ($running.Count -eq 0) { return $true }
-        Write-Warn "Still running: $($running -join ', '). Close the DICOM Enabler app to continue."
-        $answer = "$(Read-Host '  Press Enter when it is closed, or type C to cancel')".Trim()
-        if ($answer -ieq 'c' -or [Console]::IsInputRedirected) {
-            Write-Fail "The DICOM Enabler is still running. The database was not changed." "Close the app and stop the services, then re-run Initializer.bat."
-            return $false
+        # A stopped service's process can take a moment to exit
+        for ($i = 0; $i -lt 10 -and (Get-Process -Name $ServiceProcessNames -ErrorAction SilentlyContinue); $i++) { Start-Sleep -Seconds 1 }
+        while ($true) {
+            $running = @(Get-RunningEnabler)
+            if ($running.Count -eq 0) { return $true }
+            Write-Warn "Still running: $($running -join ', '). Close the DICOM Enabler app, and end any other program listed from Task Manager, to continue."
+            $answer = "$(Read-Host '  Press Enter when done, or type C to cancel')".Trim()
+            if ($answer -ieq 'c' -or [Console]::IsInputRedirected) {
+                Write-Fail "The DICOM Enabler is still running. The database was not changed." "Close the app and stop the services, then re-run Initializer.bat."
+                return $false
+            }
         }
+    } catch {
+        Write-Fail "Could not check whether the DICOM Enabler services are running: $($_.Exception.Message). The database was not changed." "Fix the problem above and re-run Initializer.bat."
+        return $false
     }
 }
 
@@ -690,7 +706,7 @@ function Select-HostChangeAction {
     Write-Host "    1) Clean - delete ALL data and settings in '$DbName' and create new, empty tables$(if ($PreviousUrl) { ' (recommended)' })"
     Write-Host "               The facility, DICOM Enabler and service token must be set again."
     Write-Host "    2) Keep  - use the existing data with the new server $(if ($PreviousUrl) { '(only if it is the same CARE server at a new address)' } else { '(same CARE server as before)' })"
-    Write-Host "    3) Cancel the server change$(if ($PreviousUrl) { " - stay on $PreviousUrl" })"
+    Write-Host "    3) $(if ($PreviousUrl) { "Cancel the server change - stay on $PreviousUrl" } else { 'Cancel - leave the data and the CARE server URL as they are, and ask again next time' })"
     while ($true) {
         $answer = "$(Read-Host '  Enter 1, 2 or 3')".Trim()
         if ($answer -eq '3' -or (-not $answer -and [Console]::IsInputRedirected)) { return 'cancel' }
@@ -956,7 +972,7 @@ if (-not $connected) {
 # so nothing more is changed (the root password included, so a re-run uses the same one).
 $dbReady = $false
 $restoreOk = $false
-$script:ServicesStopped = $false
+$script:StoppedServices = @()
 if (-not $connected) {
     Write-Step "5/9 Backing up or restoring the database (skipped - not connected, see step 3)"
 } else {
@@ -983,16 +999,20 @@ if (-not $connected) {
 if ($newUrl) {
     $saveUrl = $newUrl
     $action = $null
+    $ownerKnown = $true
     if ($dbReady -and ($dbExists -or $restoreOk)) {
-        $recordedUrl = (Get-DbValue "SELECT config_value FROM $DbName.care_config WHERE config_key = '$ServerUrlKey';").TrimEnd('/')
-        $previousUrl = if ($recordedUrl) { $recordedUrl } else { $currentUrl }
+        # Only the recorded URL says whose data this is. The build's own URL does not: the database may
+        # come from an older install or backup of another server. Not recorded = unknown, so ask.
+        $previousUrl = (Get-DbValue "SELECT config_value FROM $DbName.care_config WHERE config_key = '$ServerUrlKey';").TrimEnd('/')
+        $stayUrl = if ($previousUrl) { $previousUrl } else { $currentUrl }
         $serverData = @(Get-ServerDataSummary)
         if ($newUrl -ine $previousUrl -and $serverData.Count -gt 0) {
             $backupPath = if ($restoreOk) { $restoreFrom.FullName } else { $BackupDir }
             $action = Select-HostChangeAction $previousUrl $newUrl $serverData $backupPath
             if ($action -eq 'cancel') {
                 Write-Warn "The CARE server was not changed and no data was deleted."
-                $saveUrl = $previousUrl
+                $saveUrl = $stayUrl
+                $ownerKnown = [bool]$previousUrl
             }
         }
     } elseif (-not $dbReady -and $newUrl -ine $currentUrl) {
@@ -1004,7 +1024,7 @@ if ($newUrl) {
     $saved = Save-CareSettings $configDir $saveUrl $newApiKey
     if ($saved.Ok -and $action -eq 'clean') {
         # Only once the new server is saved: a failed save must not cost the data
-        $running = @(Get-RunningEnabler)
+        $running = @(try { Get-RunningEnabler } catch { "unknown ($($_.Exception.Message))" })
         $drop = if ($running.Count -gt 0) {
             # Started again by someone since the backup, so it may be missing their latest records
             @{ ExitCode = 1; Output = @("started again after the backup: $($running -join ', ')") }
@@ -1018,7 +1038,8 @@ if ($newUrl) {
         } else {
             Write-Fail "Could not clean '$DbName': $($drop.Output | Select-Object -First 1). The CARE server URL was not changed." "Make sure the app and services are stopped and nothing else is connected to the database, then re-run Initializer.bat."
             Undo-CareSettings $saved.Written
-            $saveUrl = $previousUrl
+            $saveUrl = $stayUrl
+            $ownerKnown = [bool]$previousUrl
             $saved = Save-CareSettings $configDir $saveUrl $newApiKey
         }
     } elseif ($saved.Ok -and $action -eq 'keep') {
@@ -1026,8 +1047,9 @@ if ($newUrl) {
     }
     $settingsChanged = $saved.Written.Count -gt 0
     $newUrl = $saveUrl
-    # The URL is recorded in care_config (step 6) only when every config file has it
-    $urlSaved = $saved.Ok -and $newUrl
+    # The URL is recorded in care_config (step 6) only when every config file has it, and never for
+    # data whose server the user has not confirmed: the next run then asks again
+    $urlSaved = $saved.Ok -and $newUrl -and $ownerKnown
     if (-not $saved.Ok) {
         Write-Warn "The CARE server URL and API token were not changed, and no data was deleted."
     } elseif ($newUrl) {
@@ -1221,12 +1243,15 @@ if ($script:HadFailure) {
     Write-Host " Setup complete!" -ForegroundColor Green
     Write-Host "========================" -ForegroundColor Green
 }
-if ($settingsChanged -or $script:ServicesStopped) {
+if ($settingsChanged -or $script:StoppedServices.Count -gt 0) {
     Write-Host ""
-    if ($script:ServicesStopped) { Write-Host " ACTION NEEDED: the services were stopped and must be started again." -ForegroundColor Yellow }
+    if ($script:StoppedServices.Count -gt 0) { Write-Host " ACTION NEEDED: the services were stopped and must be started again." -ForegroundColor Yellow }
     else { Write-Host " ACTION NEEDED: the CARE server URL or API token was changed." -ForegroundColor Yellow }
     Write-Host "   1. Open the DICOM Enabler app as administrator (close it first if it is open)." -ForegroundColor Yellow
     Write-Host "   2. Click Start Services (Stop Services first if any is still running)." -ForegroundColor Yellow
+    # The app starts only services with its own names
+    $otherServices = @($script:StoppedServices | Where-Object { $ServiceNames -notcontains $_ })
+    if ($otherServices.Count -gt 0) { Write-Host "   3. Start these from services.msc, the app does not: $($otherServices -join ', ')" -ForegroundColor Yellow }
     Write-Host " Until then no scans are received or uploaded." -ForegroundColor Yellow
 }
 if ($script:HadFailure) { exit 1 } else { exit 0 }
